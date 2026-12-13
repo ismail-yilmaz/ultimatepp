@@ -75,11 +75,13 @@ static void CDXExtRefs(Value c, SBOMComponent& m)
 			if(!m.homepage.GetCount())
 				m.homepage = url;
 		}
-		else if(ty == "distribution" || ty == "vcs") {
+		else
+		if(ty == "distribution" || ty == "vcs") {
 			if(!m.originUrl.GetCount())
 				m.originUrl = url;
 		}
-		else if(ty == "source-distribution") {
+		else
+		if(ty == "source-distribution") {
 			String alg, sum;
 			for(Value h : r["hashes"]) {
 				String a = h["alg"], v = h["content"];
@@ -179,6 +181,7 @@ protected:
 
 	
 	// ldconfig cache: one Sys() call, parsed once in C++
+	String TargetLdconfigAbi();
 	Vector<Tuple<String, String>>& LdconfigSoDB();
 	String FindSoPath(const String& base);
 	String FindSonameFile(const String& soname);
@@ -325,24 +328,64 @@ protected:
 
 // NEUTRAL / ELF HELPER IMPLEMENTATION
 
+// Maps the target compiler's predefined architecture macros to the parenthesized
+// ABI tag emitted by glibc's `ldconfig -p` (e.g. "libc6,x86-64", "libc6",
+// "libc6,AArch64") so multilib caches do not cross-contaminate lookups.
+// Returns empty when unknown (e.g. musl), disabling ABI filtering.
+String SBOMContext::TargetLdconfigAbi()
+{
+#ifdef PLATFORM_POSIX
+	if(cc.IsEmpty())
+		return String();
+	String defs = HostSys(cc + " " + builder.c_options + " -dM -E -x c /dev/null");
+	if(defs.GetCount()) {
+		auto HasMacro = [&](const char *m) { return defs.Find(String("#define ") + m + " ") >= 0; };
+		if(HasMacro("__x86_64__"))
+			return HasMacro("__ILP32__") ? "libc6,x32" : "libc6,x86-64";
+		if(HasMacro("__i386__"))
+			return "libc6";
+		if(HasMacro("__aarch64__"))
+			return "libc6,AArch64";
+		if(HasMacro("__arm__"))
+			return HasMacro("__ARM_PCS_VFP") ? "libc6,hard-float" : "libc6";
+		if(HasMacro("__riscv"))
+			return defs.Find("#define __riscv_xlen 64") >= 0 ? "libc6,double-float" : "libc6";
+		if(HasMacro("__s390x__"))
+			return "libc6,s390x";
+		if(HasMacro("__powerpc64__"))
+			return "libc6,64bit";
+	}
+#endif
+	return String();
+}
+
 Vector<Tuple<String, String>>& SBOMContext::LdconfigSoDB()
 {
 	if(!so_db_loaded) {
 		so_db_loaded = true;
-		for(String l : Split(Sys("ldconfig -p"), '\n')) {
+		String want_abi = TargetLdconfigAbi();
+		for(String l : Split(Sys("env LC_ALL=C ldconfig -p"), '\n')) {
 			int q = l.Find("=>");
 			if(q < 0)
 				continue;
 			String soname = TrimBoth(l.Left(q));
-			int sp = soname.Find(' ');              // strip "(libc6,...)" tag
-			if(sp >= 0)
+			String abi;
+			int sp = soname.Find(' ');
+			if(sp >= 0) {
+				abi = TrimBoth(soname.Mid(sp + 1));
+				abi.TrimStart("(");
+				abi.TrimEnd(")");
 				soname.Trim(sp);
+			}
+			if(want_abi.GetCount() && abi.GetCount() && abi != want_abi)
+				continue;
 			if(soname.GetCount())
 				so_db.Add(MakeTuple(soname, TrimBoth(l.Mid(q + 2))));
 		}
 	}
 	return so_db;
 }
+
 
 String SBOMContext::FindSoPath(const String& base)
 {
@@ -391,7 +434,7 @@ Vector<Vector<String>> SBOMContext::BatchReadelfNeeded(const Vector<String>& fil
 
 	bool one = qidx.GetCount() == 1;        // single file: readelf omits the header
 	int cur = one ? 0 : -1;                 // slot into qidx
-	for(String l : Split(Sys("readelf -d " + args), '\n')) {
+	for(String l : Split(Sys("env LC_ALL=C readelf -d " + args), '\n')) {
 		if(!one && l.StartsWith("File:")) { // "File: /usr/lib/.../libz.so.1"
 			String f = TrimBoth(l.Mid(5));
 			cur = -1;
@@ -443,8 +486,12 @@ VectorMap<String, String>& SBOMContext::FileOwnerDB()
 #ifdef PLATFORM_POSIX
 		if(IsDPKG())
 			DpkgBuildFileOwnerDB();
-		else if(IsRPM())
+		else
+		if(IsRPM())
 			RpmBuildFileOwnerDB();
+		else
+		if(IsPACMAN())
+			PacmanBuildFileOwnerDB();
 #endif
 	}
 	return file_owner_db;
@@ -457,10 +504,9 @@ VectorMap<String, String>& SBOMContext::SonameOwnerDB()
 #ifdef PLATFORM_POSIX
 		if(IsRPM())
 			RpmBuildSonameOwnerDB();
-		else if(IsDPKG())
+		else
+		if(IsDPKG())
 			DpkgBuildShlibsOwnerDB();
-		else if(IsPACMAN())
-			PacmanBuildFileOwnerDB();
 #endif
 	}
 	return soname_owner_db;
@@ -484,12 +530,8 @@ String SBOMContext::OwnerOfFile(const String& file)
 	if(IsDPKG())
 		return PkgNameOnly(Sys("dpkg -S " + file));
 	if(IsPACMAN()) {
-		String r = TrimBoth(Sys("pacman -Qo " + file));
-		int q = r.ReverseFind(' ');
-		if(q < 0) return String();
-		r = r.Left(q);
-		q = r.ReverseFind(' ');
-		return q >= 0 ? TrimBoth(r.Mid(q)) : String();
+		String r = TrimBoth(Sys("env LC_ALL=C pacman -Qoq \"" + file + "\""));
+		return r.Find(' ') >= 0 || r.Find(':') >= 0 ? String() : r;
 	}
 	return String();                                // BREW: later drop-in
 }
@@ -722,7 +764,8 @@ String SBOMContext::RpmNamespace()
 			l = TrimBoth(l);
 			if(l.StartsWith("ID="))
 				id = TrimBoth(l.Mid(3));
-			else if(l.StartsWith("VERSION_ID="))
+			else
+			if(l.StartsWith("VERSION_ID="))
 				vid = TrimBoth(l.Mid(11));
 		}
 		id.TrimStart("\"");  id.TrimEnd("\"");
@@ -789,76 +832,89 @@ void SBOMContext::RpmFillPkgMeta(SBOMComponent& m)
 // One line per file: pkgname /path/to/file
 void SBOMContext::PacmanBuildFileOwnerDB()
 {
-    String out = Sys("pacman -Ql");
-    for(String l : Split(out, '\n')) {
-        if(int q = l.Find(' '); q >= 0) {
-            String pkg = TrimBoth(l.Left(q));
-            String path = TrimBoth(l.Mid(q + 1));
-            if(IsNull(pkg) || IsNull(path) || path.EndsWith("/"))
-                continue;
-            file_owner_db.GetAdd(path, pkg);
-        }
-    }
+	String out = Sys("env LC_ALL=C pacman -Ql");
+	for(const String& l : Split(out, '\n')) {
+		if(int q = l.Find(' '); q >= 0) {
+			String pkg = TrimBoth(l.Left(q));
+			String pth = TrimBoth(l.Mid(q + 1));
+			if(IsNull(pkg) || IsNull(pth) || pth.EndsWith("/"))
+				continue;
+			file_owner_db.GetAdd(pth, pkg);
+		}
+	}
 }
 
 String SBOMContext::PacmanNamespace()
 {
-    return "arch";
+	return Nvl(OsReleaseField("ID"), "arch");
 }
 
 String SBOMContext::PacmanDistro()
 {
-    String v = OsReleaseField("VERSION_ID");
-    if(v.IsEmpty())
-        v = OsReleaseField("BUILD_ID");
-    return Nvl(v, "rolling");
+	String v = OsReleaseField("VERSION_ID");
+	if(v.IsEmpty())
+		v = OsReleaseField("BUILD_ID");
+	return Nvl(v, "rolling");
 }
 
 void SBOMContext::PacmanFillPkgMeta(SBOMComponent& m)
 {
-    String out = Sys("pacman -Qi " + m.name);
-    String version, url, arch, lic;
-    for(const String& l : Split(out, '\n')) {
-        if(int q = l.Find(':'); q >= 0) {
-            String key = TrimBoth(l.Left(q));
-            String val = TrimBoth(l.Mid(q + 1));
-            
-            if(key == "Version")
-                version = val;
-            else if(key == "URL")
-                url = val;
-            else if(key == "Architecture")
-                arch = val;
-            else if(key == "Licenses")
-                lic = val;
-        }
-    }
+	String out = Sys("env LC_ALL=C pacman -Qi " + m.name);
+	String ver, url, arc, lic;
+	for(const String& l : Split(out, '\n')) {
+		if(l.StartsWith(" "))
+			continue;
+		if(int q = l.Find(':'); q >= 0) {
+			String key = TrimBoth(l.Left(q));
+			String val = TrimBoth(l.Mid(q + 1));
 
-    if(version.IsEmpty()) {
-        m.homepage = String();
-        return;
-    }
-    m.version = version;
-    m.homepage = url;
+			if(key == "Version")
+				ver = val;
+			else
+			if(key == "URL")
+				url = val;
+			else
+			if(key == "Architecture")
+				arc = val;
+			else
+			if(key == "Licenses")
+				lic = val;
+		}
+	}
 
-    for(String s : Split(lic, ' ')) {
-        s = TrimBoth(s);
-        if(s.GetCount() && s != "None")
-            m.licenses << s;
-    }
+	if(ver.IsEmpty()) {
+		m.homepage = String();
+		return;
+	}
+	m.version = ver;
+	m.homepage = url.GetCount() && url != "None" ? url : String();
 
-    m.purl << "pkg:pacman/" << PacmanNamespace() << '/' << m.name << '@' << m.version;
+	if(lic.GetCount() && lic != "None") {
+		m.licenses.Clear();
+		if(lic.Find("  ") >= 0) {
+			for(String s : Split(lic, "  ")) {
+				s = TrimBoth(s);
+				if(s.GetCount() && s != "None")
+					m.licenses << s;
+			}
+		}
+		else
+			m.licenses << lic;
+	}
 
-    String quals;
-    if(arch.GetCount() && arch != "any")
-        quals << "?arch=" << arch;
-        
-    String distro = PacmanDistro();
-    if(distro.GetCount())
-        quals << (quals.GetCount() ? '&' : '?') << "distro=" << distro;
+	m.purl << "pkg:pacman/" << PacmanNamespace() << '/' << m.name << '@' << m.version;
 
-    m.purl << quals;
+	String quals;
+	if(arc.GetCount() && arc != "any")
+		quals << "?arch=" << arc;
+
+	String dis = PacmanDistro();
+	if(dis.GetCount())
+		quals << (quals.GetCount() ? '&' : '?') << "distro=" << dis;
+
+	m.purl << quals;
 }
+
 // GIT FAMILY IMPLEMENTATION
 
 // Cache keyed by canonical root; quoted git -C "<root>". Failure ->
@@ -1110,7 +1166,8 @@ String SBOMContext::VcpkgPedigreeCommit(const SBOMComponent& m, String& viaTag)
 				pinnedRepo = repoPath;
 			}
 		}
-		else if(upstreamTag.GetCount() == 0) {
+		else
+		if(upstreamTag.GetCount() == 0) {
 			upstreamRepo = repoPath;
 			upstreamTag  = ref;
 		}
@@ -1296,9 +1353,11 @@ void SBOMContext::FillPkgMeta(SBOMComponent& m)
 
 	if(IsDPKG())
 		DpkgFillPkgMeta(m);
-	else if(IsRPM())
+	else
+	if(IsRPM())
 		RpmFillPkgMeta(m);
-	else if(IsPACMAN())
+	else
+	if(IsPACMAN())
 		PacmanFillPkgMeta(m);
 }
 
@@ -1475,7 +1534,7 @@ String SBOMContext::GetResolvedOwner(const String& base)
 
 	String owner;
 #ifdef PLATFORM_POSIX
-	if(IsRPM() || IsDPKG())
+	if(IsRPM() || IsDPKG() || IsPACMAN())
 		owner = OwnerOfFileFast(realpath);
 #endif
 	if(!owner.GetCount())
@@ -1530,7 +1589,8 @@ bool SBOMContext::GatherOwnPackages()
 					        + "/archive/" + sha1 + ".zip";
 				if(archive.GetCount())
 					m.sourceDistributions << MakeTuple<String, String, String>(archive, String(), String());
-				else if(m.originUrl.GetCount())    // non-github origin: plain clone URL
+				else
+				if(m.originUrl.GetCount())         // non-github origin: plain clone URL
 					m.sourceDistributions << MakeTuple<String, String, String>(m.originUrl, String(), String());
 				// pkg:github identity — derived, never assumed. Monorepo
 				// packages differentiate via subpath.
@@ -1582,7 +1642,8 @@ bool SBOMContext::GatherOwnPackages()
 				Value sbom = ParseJSON(LoadFile(file));
 				if(sbom["components"].Is<ValueArray>())
 					ReadCDXDocument(sbom, i);        // full CycloneDX document
-				else if(sbom.Is<ValueArray>())
+				else
+				if(sbom.Is<ValueArray>())
 					for(Value p : sbom)
 						ReadComponent(p, i);         // legacy SPDX fragment (array)
 				else
@@ -1694,7 +1755,8 @@ bool SBOMContext::ResolveDeclarations()
 			tier = DeclTier(d.decl, d.name, link_mode, DynTierOf(owner));
 			if(tier == T_DYNAMIC_PLATFORM && owner.GetCount())
 				nm = owner;               // Use owning package name, not bare soname
-			else if(tier == T_STATIC_THIRD_PARTY)
+			else
+			if(tier == T_STATIC_THIRD_PARTY)
 				nm = d.name;
 		}
 		
@@ -1706,7 +1768,7 @@ bool SBOMContext::ResolveDeclarations()
 			m.external = tier;
 			
 #ifdef PLATFORM_POSIX
-			if(!win_target && (IsRPM() || IsDPKG())
+			if(!win_target && (IsRPM() || IsDPKG() || IsPACMAN())
 			&& (tier == T_STATIC_THIRD_PARTY || tier == T_DYNAMIC_PLATFORM))
 				FillPkgMeta(m);
 #endif
@@ -1948,7 +2010,8 @@ bool SBOMContext::AddLlvmMingwToolchain()
 				String ty = r["type"], url = r["url"];
 				if(ty == "vcs")
 					cs[ci].vcsUrl = url;
-				else if(ty == "distribution")
+				else
+				if(ty == "distribution")
 					cs[ci].originUrl = url;
 			}
 			if(clang && own_ci[0] >= 0)
@@ -2067,7 +2130,7 @@ bool SBOMContext::ClosePosixNeeded()
 					SBOMComponent& m = cs.Add();
 					m.bom_ref = m.name = nm;
 					m.external = T_DYNAMIC_PLATFORM_TRANSITIVE;
-					if(IsRPM() || IsDPKG())
+					if(IsRPM() || IsDPKG() || IsPACMAN())
 						FillPkgMeta(m);
 				}
 				int fq = ci_ext.Get(from, -1);
@@ -2109,14 +2172,18 @@ bool SBOMContext::AddPosixBaseline()
 			if(own_ci[0] >= 0)
 				AddDependency(cs[own_ci[0]], nm);
 		}
-		else if(link_mode == LINK_DYNAMIC) {
+		else
+		if(link_mode == LINK_DYNAMIC) {
 			progress_total = progress_done + 4;
 			for(const char *rt : {"c", "m", "stdc++", "gcc_s"}) {
 				if(Tick())
 					return false;
-				String owner = OwnerOfFileFast(DynOwnerFile(rt));
+				String rp = DynOwnerFile(rt);
+				String owner = OwnerOfFileFast(rp);
 				if(owner.IsEmpty() && IsRPM())
 					owner = SonameOwnerDB().Get("lib" + String(rt) + ".so.1", String());
+				if(owner.IsEmpty())
+					owner = OwnerOfFile(rp);
 				String nm = owner.GetCount() ? owner : String("lib") + rt;
 				bool fresh;
 				int c = CompIdxExt(nm, fresh);
@@ -2128,7 +2195,8 @@ bool SBOMContext::AddPosixBaseline()
 						FillPkgMeta(m);
 
 				}
-				else if(cs[c].external > T_DYNAMIC_PLATFORM)
+				else
+				if(cs[c].external > T_DYNAMIC_PLATFORM)
 					cs[c].external = T_DYNAMIC_PLATFORM;    // direct req outranks transitive discovery
 					
 				if(own_ci[0] >= 0)
