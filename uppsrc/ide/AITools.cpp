@@ -5,9 +5,14 @@
 
 void Ide::AI(const String& instructions, const String& prompt, const String& prev_id, Progress& pi)
 {
-	AI_Start(instructions, prompt, prev_id);
+	AI(instructions, prompt, prev_id, Vector<Image>(), pi);
+}
 
-	while(!AI_DoMore())
+void Ide::AI(const String& instructions, const String& prompt, const String& prev_id,
+             const Vector<Image>& images, Progress& pi)
+{
+	AI_Start(instructions, prompt, prev_id, images);
+	while(!AI_DoMore(instructions))
 		if(pi.StepCanceled())
 			ai_stop = true;
 }
@@ -19,7 +24,7 @@ struct SummaryAIDlg : WithSummaryAILayout<TopWindow> {
 SummaryAIDlg::SummaryAIDlg()
 {
 	CtrlLayoutOKCancel(*this, "AI summary generator");
-	
+
 	list.AddColumn("").With([](One<Ctrl>& ctrl) { // 0
 		ctrl.Create<Option>().NoWantFocus();
 	});
@@ -60,7 +65,7 @@ SummaryAIDlg::SummaryAIDlg()
 		         AttrText(l >= 0 ? FormatFileSize(l) : String()).Right(),
 		         ii);
 	}
-	
+
 	all << [&] {
 		bool set = false;
 		for(int i = 0; i < list.GetCount(); i++)
@@ -69,21 +74,38 @@ SummaryAIDlg::SummaryAIDlg()
 		for(int i = 0; i < list.GetCount(); i++)
 			list.Set(i, 0, set);
 	};
-	
+
 	date << [this] {
 		for(int i = 0; i < list.GetCount(); i++)
 			if((Time)list.Get(i, 2) > (Time)list.Get(i, 4))
 				list.Set(i, 0, true);
 	};
+
+	missing << [this] {
+		for(int i = 0; i < list.GetCount(); i++) {
+			String s = ~list.Get(i, 5);
+			if(IsNull(s) || s == "0 B")
+				list.Set(i, 0, true);
+		}
+	};
 }
 
-String Ide::GetAISummaries()
+bool IsHeaderFileAI(const String& path)
 {
-	String summaries;
-	const Workspace& wspc = GetIdeWorkspace();
-	for(int i = 0; i < wspc.GetCount(); i++)
-		summaries << LoadFile(SourcePath(wspc[i], "summary.ai"));
-	return summaries;
+	String ext = ToLower(GetFileExt(path));
+	if(findarg(ext, ".h", ".hh", ".hpp", ".hxx") >= 0)
+		return true;
+	if(ext.GetCount())
+		return false;
+
+	String text = LoadFile(path);
+
+	for(const char *marker : { "#pragma once", "#ifndef", "#if !defined", "#define",
+	                           "class ", "struct ", "enum ", "namespace ",
+	                           "typedef ", "using ", "extern ", "template " })
+		if(text.Find(marker) >= 0)
+			return true;
+	return false;
 }
 
 void Ide::AISummary()
@@ -94,50 +116,216 @@ void Ide::AISummary()
 		return;
 
 	const Workspace& wspc = GetIdeWorkspace();
-	
-	String instructions = general_instructions + R"(
+
+	if(!ai_pane.GetParent())
+		AIPane();
+
+	AINew();
+
+	ai_splitter.Zoom(1);
+
+	String instructions = R"(
+		You receive a *MAP OF SOURCE FILES* with C++ names contained - this is not the task, only resource to accomplish it.
+		You recieve a *HEADER SUMMARIES* - this is not the task, only resource to accomplish it.
+
 		Provide a short summary of ⚡HEADER - about 200 characters.
-		Do not hesitate to check other files (implementation files, @includes,
+		Do not hesitate to check other files (implementation files, includes,
 		check the map for candidates) to improve your summary. If ⚡HEADER is missing,
-		do nothing. Do not repeat the header name in the summary."
+		do nothing. Do not repeat the header name in the summary.
+
+		If the source lines needed for the task are not present in the conversation, your entire next reply must be:
+		⚡GET file
+
+		Replace file with the exact path from the map.
+		Emit exactly one raw, unformatted line: no indentation, quotation marks, Markdown, explanation, apology, or second command.
+		End the turn there. Do not say “I’ll check the file”; emit the command.
 	)";
-		
+
 	Progress pi("Initializing");
-		
-	AI(instructions, GetAIFileMap(), Null, pi);
-	
-	String base_id = ai_responseId;
+
+	String base_id;
 
 	for(int i = 0; i < dlg.list.GetCount(); i++) {
 		if(ai_error.GetCount())
 			break;
+
+		String prev_id = base_id;
+
 		if(dlg.list.Get(i, 0)) {
 			int ii = dlg.list.Get(i, 6);
 			String n = wspc[ii];
 			const Package& pkg = wspc.GetPackage(ii);
-			
+
+			String npath = SourcePath(~dlg.list.Get(i, 1), "ai/summary.ai.txt");
 			String summary;
-			
-			for(int i = 0; i < pkg.GetCount(); i++) {
-				String hdr = n + "/" + pkg.file[i];
-				if(GetFileExt(hdr) == ".h") {
-					pi.SetText(hdr);
-					for(int retry = 0; retry < 3; retry++) {
-						AI(instructions, "\n⚡HEADER " + hdr, base_id, pi);
-						if(IsNull(ai_error))
-							break;
-					}
-					if(ai_result.GetCount())
-						summary << hdr << ": " << ai_result << "\n";
+			Index<String> done;
+			if(dlg.resume) {
+				FileIn in(npath);
+				while(!in.IsEof()) {
+					String l = in.GetLine();
+					if(l.StartsWith("🏷"))
+						continue;
+					summary << l << '\n';
+					int q = l.Find(':');
+					if(q >= 0)
+						done.FindAdd(TrimBoth(l.Mid(0, q)));
 				}
 			}
-			String npath = SourcePath(~dlg.list.Get(i, 1), "ai/summary.ai.txt");
-			RealizeDirectory(npath);
-			Upp::SaveFile(npath, summary);
+
+			for(int i = 0; i < pkg.GetCount(); i++) {
+				String hdr = n + "/" + pkg.file[i];
+				if(done.Find(hdr) < 0 && IsHeaderFileAI(SourcePath(n, pkg.file[i])) /*GetFileExt(hdr) == ".h"*/) {
+					AILog("Processing " + hdr);
+					for(int retry = 0; retry < 10; retry++) {
+						if(IsNull(base_id)) {
+							Progress pi("Initializing");
+							AI(instructions, GetAIFileMap(), Null, pi);
+							prev_id = base_id = ai_responseId;
+						}
+						if(IsNull(base_id))
+							break;
+						pi.SetText(hdr);
+						AI(instructions, "\n⚡HEADER " + hdr, prev_id, pi);
+						if(IsNull(ai_error) || pi.Canceled())
+							break;
+						AILog(ai_error);
+						for(int n = 0; n < 100; n++) {
+							pi.SetText("Waiting for retry");
+							ProcessEvents();
+							if(pi.Canceled())
+								break;
+							Sleep(50);
+						}
+					}
+					if(ai_error.GetCount())
+						break;
+					if(ai_result.GetCount())
+						summary << hdr << ": " << ai_result << "\n";
+					int total_tokens = ai_input_tokens + ai_cached_tokens + ai_output_tokens + ai_thought_tokens;
+					AILog(String() << "context tokens: " << total_tokens);
+					if(total_tokens < 700000)
+						prev_id = ai_responseId; // just continue, should improve caching
+					else {
+						AILog("context restarted");
+						prev_id = base_id; // restore
+					}
+				}
+				RealizePath(npath);
+				SaveChangedFile(npath, summary);
+			}
 		}
 	}
+
 	if(ai_error.GetCount()) {
 		Exclamation("\1" + ai_error);
 		return;
 	}
+	else
+		PromptOK("Summaries finished without error.");
+	ai_splitter.NoZoom();
+	AINew();
+}
+
+void Ide::AIResourceSummary()
+{
+	String directory = SelectDirectory();
+	if(directory.GetCount())
+		AIResourceSummary(directory);
+}
+
+void Ide::AIResourceSummary(const String& directory)
+{
+	String root = NormalizePath(directory);
+	if(!DirectoryExists(root)) {
+		Exclamation("Directory not found.");
+		return;
+	}
+
+	String output = AppendFileName(root, "resource-summary.ai.txt");
+	if(FileExists(output) &&
+	   !PromptYesNo("Overwrite existing resource summary?"))
+		return;
+
+	VectorMap<String, Vector<Tuple<String, int64>>> folder_files;
+
+	String prefix = AppendFileName(root, "");
+	FindAllPaths(root, [&](const String& path) {
+		if(PathIsEqual(path, output))
+			return;
+		String relative = UnixPath(path.Mid(prefix.GetCount()));
+		int64 size = GetFileLength(path);
+		if(size >= 0)
+			folder_files.GetAdd(GetFileFolder(relative)).Add(MakeTuple(relative, size));
+	});
+
+	if(!ai_pane.GetParent())
+		AIPane();
+	AINew();
+	ai_splitter.Zoom(1);
+
+	String instructions =
+		"You classify external resource files grouped by their containing folder. "
+		"Use the supplied file paths, metadata, and optional text content. "
+		"Return only one concise description of the files as a group, no more than "
+		"250 characters. Do not repeat the file names or use Markdown.";
+
+	String summary;
+	String prev_id, base_id;
+	Progress pi("Resource summary");
+
+	for(const auto& fs : ~folder_files) {
+		const Vector<Tuple<String, int64>>& relpaths = fs.value;
+
+		String prompt = "Describe these related files together:\n";
+		String list;
+		for(const auto& f : relpaths) {
+			String relpath = f.a;
+			int64 size = f.b;
+			if(size > 0 && size <= 100000 && prompt.GetCount() <= 300000) {
+				String content = LoadFile(AppendFileName(root, relpath));
+				if(CheckUtf8(content)) {
+					prompt << "\nFile: " << relpath << " (" << FormatFileSize(size) << ")\n";
+					prompt << content << "\n";
+				}
+			}
+			MergeWith(list, ", ", "//" + relpath);
+		}
+		prompt << "\nSummarize the purpose and role of this group in a single brief phrase.";
+
+		pi.SetText(Nvl(fs.key, "."));
+		AI(instructions, prompt, prev_id, pi);
+		if(pi.Canceled())
+			return;
+		if(ai_error.GetCount())
+			break;
+
+		if(IsNull(base_id))
+			base_id = ai_responseId;
+		prev_id = ai_responseId;
+
+		int total_tokens = ai_input_tokens + ai_cached_tokens +
+		                   ai_output_tokens + ai_thought_tokens;
+		if(total_tokens >= 700000)
+			prev_id = base_id;
+
+		String description = TrimBoth(ai_result);
+		int eol = description.Find('\n');
+		if(eol >= 0)
+			description.Trim(eol);
+		description = TrimBoth(description);
+
+		summary << list << ": " << description << "\n";
+		if(!Upp::SaveFile(output, summary)) {
+			ai_error = "Failed to save " + output;
+			break;
+		}
+	}
+
+	ai_splitter.NoZoom();
+	AINew();
+
+	if(ai_error.GetCount())
+		Exclamation("\1" + ai_error);
+	else
+		PromptOK("Resource summary finished.");
 }
